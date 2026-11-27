@@ -29,7 +29,7 @@ unset _cfg_key _cfg_line _cfg_value
 
 # --- pinned engine build (hashed into the image tag with docker/ and patches/engine/*.patch) ----------------------
 TF_REPO="${TF_REPO:-https://github.com/ashhart/TensorFold.git}"
-TF_REF="${TF_REF:-81de26f649677aa72ae0034d4af6e010cd947038}"
+TF_REF="${TF_REF:-f56b1420ff3e17fa531d90eb97bef41053cd852d}"      # TensorFold v1.3.6 (2026-11-26); docs/tf-1.3.6-port.md
 ZIG_VERSION="${ZIG_VERSION:-0.17.0}"
 ZIG_SHA256="${ZIG_SHA256:-1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026}"
 SM="${SM:-120}"                                  # RTX PRO 6000 Blackwell: sm_120

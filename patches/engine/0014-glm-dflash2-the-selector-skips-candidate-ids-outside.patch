@@ -1,9 +1,10 @@
-From 89c9139da16bda0165dd4090d75cddca8cf1f15c Mon Sep 17 00:00:00 2001
-From: local <local@x>
-Date: Fri, 20 Nov 2026 16:33:41 +0200
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Takuya Fujimura <takuya.fujimura@gmail.com>
+Date: Fri, 27 Nov 2026 21:05:22 +0900
 Subject: [PATCH] glm dflash2: the selector skips candidate ids outside the
  vocabulary (no-winner id 0x7fffffff crashed the host)
 
+Ported to TensorFold v1.3.6: applies unchanged.
 ---
  zig/src/families/glm/dflash_select.zig | 3 ++-
  1 file changed, 2 insertions(+), 1 deletion(-)
@@ -30,5 +31,5 @@ index 996398e1d..9930c8884 100644
          const P = dr.pred[prev * RANK ..][0..RANK];
          var pg: [RANK]f32 = undefined;
 -- 
-2.53.0
+2.56.0
 
