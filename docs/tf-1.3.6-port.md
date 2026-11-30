@@ -1,7 +1,8 @@
 # Port to TensorFold v1.3.6
 
 The engine pin moved from `81de26f6` (1.3.0 plus changes up to 2026-11-19, between releases 1.3.1 and 1.3.2) to
-**v1.3.6, `f56b1420ff3e17fa531d90eb97bef41053cd852d`** (2026-11-26): 2,772 upstream commits. Sixteen patches became thirteen.
+**v1.3.6, `f56b1420ff3e17fa531d90eb97bef41053cd852d`** (2026-11-26): 2,772 upstream commits. Sixteen patches became thirteen;
+two more from the 1.3.5 line (`0017`, `0018`) were added afterwards, so the set is `0004`-`0018`.
 Numbers are kept (`0004`-`0016`), so a log or a CHANGELOG line that names a patch still names the same change; `0001`-`0003`
 are gone because upstream carries them. The patches were rebased one at a time with `git cherry-pick -n` on a clone of
 upstream and regenerated, so each file in `patches/engine/` applies to the one before it, and the whole set applies to
@@ -10,6 +11,10 @@ v1.3.6 with the Dockerfile's `git apply` loop and gives the same tree as the han
 Image built, not deployed: `tensorfold-glm53-zig:c62dbc5b410e` (`scripts/prepare.sh --label`; id `sha256:d09a220e6d26`,
 5.08 GB, `tensorfold-native 1.3.6`, nvcc 13.3.73, 13 patches, built in 589 s with `ZIG_JOBS=6`). The tag is the hash of
 `docker/Dockerfile`, `patches/engine/*.patch`, `TF_REF` and the Zig pin, so it cannot replace the running image.
+
+With `0017`-`0018` added (15 patches) the image is **`tensorfold-glm53-zig:27c7ba4fe0d3`** (`tf.patches=27c7ba4fe0d3`, id
+`sha256:e1324a4ed56d`, 5.08 GB, `tensorfold-native 1.3.6`; `zig build install native grammar` took 631 s with `ZIG_JOBS=6`,
+the Dockerfile applied all 15 patches). Built, not deployed.
 
 ## Decision per patch
 
@@ -92,3 +97,28 @@ full-attention kernel, #3790; replies with images can differ), `TF_GLM_DRAFT_SPL
 6. An image request (`VISION=1`), then the same prompt twice for the prompt cache (device and host tier).
 7. `CONTEXT=524288` with a 4 x 100k mix plus one 400k prompt (the pool must not fall below the old image's page count).
 8. Only then `KV_SHARD=1` (`tf-cuda-test glm-kv-shard-check`), not before.
+
+## Two 1.3.5 fixes added to the set (0017, 0018)
+
+Both come from `origin/tensorfold-1.3.5` in this repository: `39caf3d` (its `0006`) and `036dfd2` (its `0007`). Neither fix is
+in upstream v1.3.6.
+
+| Patch | Decision | Evidence |
+| --- | --- | --- |
+| 0017 a sharded stream's reply is capped to what one part holds | ported (clean) | `cuda_pages.zig`'s two hunks apply as they were: 0013's sharded open kept the same lines (`if (p.shard) |x|`, `n > tableLen`, `n > x.parts.h`), and `replyFor`/`Parts.h` are unchanged. `glm_image_cache_host.zig` takes `c.pages.shard = null` explicitly (the field defaults to null; `replyFor` now reads it). `cuda_kv_shard_pages_test.zig` gains 0006's test unchanged. Upstream 1.3.6 still budgets `p.pool.total()` in `replyFor` with no shard branch, and `openWithFor`'s sharded branch counts the asked reply, so a chat past about half the window still fails `PoolTooSmall`; the fix is not upstream. |
+| 0018 a call after an opener its prose follows is the call (0096) | ported (clean) | Both `tool_parse.zig` hunks and the test hunks apply as they were; 0011's `openaiCall` refusal path and rejection logging sit in the same envelope loop and are untouched. Upstream's `parseWith` has no retry from an inner opener (only the first opener begins the envelope), so the fix is not upstream. |
+
+The two patches were committed on a scratch clone of the ported tree (base `f56b1420` + `0004`-`0016`) and regenerated with
+`git format-patch --zero-commit`, so each applies to the one before it. The whole `0004`-`0018` set applies to v1.3.6 with the
+Dockerfile's `git apply` loop and gives a tree identical to the hand-ported one (`git diff` between the two is empty).
+
+### Checks for 0017-0018 (no GPU)
+
+- `test-glm-kv-pages-host`, `test-glm-fp8-kv-host`, `test-glm-pages-host`, `test-glm-snapshots-host`, `test-glm-startup-host`
+  and `test-cuda-host` (the glm module's whole suite, which holds `cuda_kv_shard_pages_test.zig` and its new test) pass.
+- `test-tool-parse-host`, `test-tool-visibility-http-host`, `test-think-off-split-host` pass.
+- `scripts/tests/run.sh` passes on the tree with `0017`-`0018`.
+- The 27 host steps above and `test-cuda-host` (all of it, the glm module's suite included) exit 0 on the tree with
+  `0017`-`0018`, with `ZIG_JOBS` left at its default.
+- 0017's test fails on the tree without it (the sharded open refuses a reply a part could hold); 0018's two new parser tests
+  fail without it (the call reads as prose).
