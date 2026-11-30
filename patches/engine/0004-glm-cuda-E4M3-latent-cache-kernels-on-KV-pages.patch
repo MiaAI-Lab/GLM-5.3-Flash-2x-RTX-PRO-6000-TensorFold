@@ -1,8 +1,9 @@
-From 8c3d4fb086469053ccac87bf64beb8d057ccfb7b Mon Sep 17 00:00:00 2001
-From: MiaAI_Lab <mia.ailab1@gmail.com>
-Date: Fri, 20 Nov 2026 01:35:44 +0200
-Subject: [PATCH 04/12] glm cuda: E4M3 latent cache kernels on KV pages
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Takuya Fujimura <takuya.fujimura@gmail.com>
+Date: Fri, 27 Nov 2026 20:54:23 +0900
+Subject: [PATCH] glm cuda: E4M3 latent cache kernels on KV pages
 
+Ported to TensorFold v1.3.6: applies unchanged (the mla.cuh and glm_glue kernels are untouched upstream).
 ---
  zig/kernels/cuda/common/mla.cuh      | 37 ++++++++++++++++++++++++----
  zig/kernels/cuda/glm_glue_attn.cuh   | 18 ++++++++++++++
@@ -10,7 +11,7 @@ Subject: [PATCH 04/12] glm cuda: E4M3 latent cache kernels on KV pages
  3 files changed, 63 insertions(+), 5 deletions(-)
 
 diff --git a/zig/kernels/cuda/common/mla.cuh b/zig/kernels/cuda/common/mla.cuh
-index 782884202..fb535d042 100644
+index 2097ea5ab..a49f0b118 100644
 --- a/zig/kernels/cuda/common/mla.cuh
 +++ b/zig/kernels/cuda/common/mla.cuh
 @@ -44,13 +44,16 @@ constexpr int wide_smem() {
@@ -80,10 +81,10 @@ index 782884202..fb535d042 100644
            dst[wide(key, u) + j] = __float2bfloat16_rn(__fmul_rn(v.x, row_scale));
            dst[wide(key, u) + j + 1] = __float2bfloat16_rn(__fmul_rn(v.y, row_scale));
 diff --git a/zig/kernels/cuda/glm_glue_attn.cuh b/zig/kernels/cuda/glm_glue_attn.cuh
-index 11fe779be..1ea4683c1 100644
+index 48433be8a..0e0d0f1b1 100644
 --- a/zig/kernels/cuda/glm_glue_attn.cuh
 +++ b/zig/kernels/cuda/glm_glue_attn.cuh
-@@ -42,6 +42,24 @@ extern "C" __global__ void __launch_bounds__(256)
+@@ -43,6 +43,24 @@ extern "C" __global__ void __launch_bounds__(256)
                                   po, pm, pl, rows, heads, w, scale, sparse, nullptr, 0, scales);
  }
  
@@ -130,5 +131,5 @@ index 241b66add..f9ebbafa6 100644
 +  tf_kv_fp8::quant_row<512, true>(__bfloat162float(lat[r * stride + d]), d, cache + page + row * 512, s, red);
 +}
 -- 
-2.53.0
+2.56.0
 

@@ -1,8 +1,11 @@
-From c7097eff01a506cfaaca70aaa44d3ebf2d19d789 Mon Sep 17 00:00:00 2001
-From: MiaAI_Lab <mia.ailab1@gmail.com>
-Date: Fri, 20 Nov 2026 01:41:39 +0200
-Subject: [PATCH 09/12] server: 100 images, TF_EXTRA_EOS, TF_THINK_OFF_SPLIT
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Takuya Fujimura <takuya.fujimura@gmail.com>
+Date: Fri, 27 Nov 2026 20:59:34 +0900
+Subject: [PATCH] server: 100 images, TF_EXTRA_EOS, TF_THINK_OFF_SPLIT
 
+Ported to TensorFold v1.3.6 by hand: chat.zig, chat_generation.zig and root.zig merged around upstream's grammar, report_seed,
+deadline and eos_phase changes; TF_EXTRA_EOS still merges into the server's eos ids, so the streamed and whole reply paths
+see it. --vision-max-images still allows 100 here (upstream: 64).
 ---
  zig/build/cuda.zig                      |   1 +
  zig/src/server/chat.zig                 |   3 +-
@@ -19,10 +22,10 @@ Subject: [PATCH 09/12] server: 100 images, TF_EXTRA_EOS, TF_THINK_OFF_SPLIT
  create mode 100644 zig/src/server/think_off_split_test.zig
 
 diff --git a/zig/build/cuda.zig b/zig/build/cuda.zig
-index 75cf7b194..27b55419c 100644
+index 1348c5395..112a1a5c1 100644
 --- a/zig/build/cuda.zig
 +++ b/zig/build/cuda.zig
-@@ -402,6 +402,7 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, build_options: *st
+@@ -484,6 +484,7 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, build_options: *st
      const parse_tests = b.createModule(.{ .root_source_file = b.path("zig/src/server/tool_parse_test.zig"), .target = host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "engine_api", .module = native_modules.api }, .{ .name = "tokenizer", .module = mods.tokenizer }, .{ .name = "template", .module = template } } });
      _ = @import("server.zig").addTo(b, parse_tests, host, .debug);
      @import("server.zig").toolHostTests(b, parse_tests, server_tests, step);
@@ -31,21 +34,21 @@ index 75cf7b194..27b55419c 100644
      const living_run = b.addRunArtifact(b.addTest(.{ .root_module = mods.living }));
      const shards = b.createModule(.{ .root_source_file = b.path("zig/src/living_shards_test.zig"), .target = host, .optimize = .debug, .link_libc = true, .imports = &.{.{ .name = "living", .module = mods.living }} });
 diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
-index 3eb1098fd..4cbb6ae6e 100644
+index 17a932603..5f7a6f07f 100644
 --- a/zig/src/server/chat.zig
 +++ b/zig/src/server/chat.zig
-@@ -269,7 +269,8 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
+@@ -394,7 +394,8 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
      };
      srv.release(preparing, null); // a background request waits only while a foreground one prepares
      preparing = false;
--    var gen: Generation = .{ .srv = srv, .a = a, .box = &box, .id = id, .asked = input.cancel, .reply_id = input.id, .seed = if (request.sampling) |v| v.seed else null, .sink = sink, .thinking = prepared.reasoning or (srv.text.vtable.format != .kimi and srv.info.capability(.reasoning) and reply_text.isChannel(srv.markers)), .chat = input.prompt == null, .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .max_tokens = request.max_tokens, .tools = input.tools, .token_ids = prepared.token_ids, .lp = if (request.logprobs != null) .{ .positions = if (sink) |s| s.tokens != null else false } else null, .loop_stop = request.loop_stop, .single = fields_mod.flag(input.fields, "tool_call_single") orelse false, .recover = input.prompt == null and request.structure == null };
+-    var gen: Generation = .{ .srv = srv, .a = a, .box = &box, .id = id, .asked = input.cancel, .reply_id = input.id, .seed = if (request.sampling) |v| v.seed else null, .report_seed = input.choices > 1, .sink = sink, .thinking = prepared.reasoning or (srv.text.vtable.format != .kimi and srv.info.capability(.reasoning) and reply_text.isChannel(srv.markers)), .chat = input.prompt == null, .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .grammar = if (request.structure) |st| (if (st.after) |t| .{ .after = t } else .on) else .none, .max_tokens = if (input.prompt_only) 0 else request.max_tokens, .tools = input.tools, .token_ids = prepared.token_ids, .lp = if (request.logprobs != null) .{ .positions = if (sink) |s| s.tokens != null else false } else null, .loop_stop = request.loop_stop, .single = fields_mod.flag(input.fields, "tool_call_single") orelse false, .required = fields_mod.flag(input.fields, "tool_call_required") orelse false, .recover = input.prompt == null and request.structure == null, .deadline_ns = prepared.deadline_ns };
 +    const gen_thinking = prepared.reasoning or (srv.text.vtable.format != .kimi and srv.info.capability(.reasoning) and reply_text.isChannel(srv.markers));
-+    var gen: Generation = .{ .srv = srv, .a = a, .box = &box, .id = id, .asked = input.cancel, .reply_id = input.id, .seed = if (request.sampling) |v| v.seed else null, .sink = sink, .thinking = gen_thinking, .think_off_split = if (!gen_thinking and input.prompt == null and request.structure == null and request.logprobs == null) @import("think_off_split.zig").hold() else 0, .chat = input.prompt == null, .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .max_tokens = request.max_tokens, .tools = input.tools, .token_ids = prepared.token_ids, .lp = if (request.logprobs != null) .{ .positions = if (sink) |s| s.tokens != null else false } else null, .loop_stop = request.loop_stop, .single = fields_mod.flag(input.fields, "tool_call_single") orelse false, .recover = input.prompt == null and request.structure == null };
++    var gen: Generation = .{ .srv = srv, .a = a, .box = &box, .id = id, .asked = input.cancel, .reply_id = input.id, .seed = if (request.sampling) |v| v.seed else null, .report_seed = input.choices > 1, .sink = sink, .thinking = gen_thinking, .think_off_split = if (!gen_thinking and input.prompt == null and request.structure == null and request.logprobs == null) @import("think_off_split.zig").hold() else 0, .chat = input.prompt == null, .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .grammar = if (request.structure) |st| (if (st.after) |t| .{ .after = t } else .on) else .none, .max_tokens = if (input.prompt_only) 0 else request.max_tokens, .tools = input.tools, .token_ids = prepared.token_ids, .lp = if (request.logprobs != null) .{ .positions = if (sink) |s| s.tokens != null else false } else null, .loop_stop = request.loop_stop, .single = fields_mod.flag(input.fields, "tool_call_single") orelse false, .required = fields_mod.flag(input.fields, "tool_call_required") orelse false, .recover = input.prompt == null and request.structure == null, .deadline_ns = prepared.deadline_ns };
+     gen.call_end = @import("chat_inkling2.zig").callEnd(srv, gen.required, request.structure);
      defer srv.noteRequest(prepared.prompt_len, cached_tokens.within(box.cached, prepared.prompt_len), gen.collected.items.len, box.stats.drafted, box.stats.accepted, box.stats.rounds, received, gen.first_ns, gen.last_ns, box.stats.prefill_seconds, if (box.stats.prefill_seconds != null) box.stats.queued_seconds else null);
      errdefer if (!gen.engine_done) gen.cancel(); // the engine writes to the mailbox until it says finished
-     if (srv.recipients and input.prompt == null) gen.recipient = try recipient_reply.Reading.of(a, srv.text, request.prompt, input.tools, prepared.reasoning);
 diff --git a/zig/src/server/chat_generation.zig b/zig/src/server/chat_generation.zig
-index 0c5bbfb3c..0e4185b19 100644
+index 754748ae8..b4ace117c 100644
 --- a/zig/src/server/chat_generation.zig
 +++ b/zig/src/server/chat_generation.zig
 @@ -8,6 +8,7 @@ const recipient_reply = @import("recipient_reply.zig");
@@ -56,17 +59,17 @@ index 0c5bbfb3c..0e4185b19 100644
  const log = @import("log.zig");
  const cached_tokens = @import("cached_tokens.zig");
  const clock = @import("clock.zig");
-@@ -48,6 +49,7 @@ pub const Generation = struct {
-     seed: ?u64 = null,
+@@ -49,6 +50,7 @@ pub const Generation = struct {
+     report_seed: bool = false, // one of n > 1 choices: the tensorfold block names its seed
      sink: ?Sink,
      thinking: bool,
 +    think_off_split: u32 = 0, // TF_THINK_OFF_SPLIT's hold for this thinking-off chat reply; 0: not split
      chat: bool = true,
      stops: reply_text.Stops,
      ignore_eos: bool,
-@@ -75,6 +77,12 @@ pub const Generation = struct {
-     loop_stop: bool = false, // --loop-guard-stop: the engine ends the reply where the loop guard fires
-     recover: bool = false, // a chat request with no forced tool or structure: an unclosed think block may be the answer
+@@ -82,6 +84,12 @@ pub const Generation = struct {
+     deadline_ns: ?i96 = null, // "deadline_s": when the server ends the reply itself
+     deadline_hit: bool = false, // it did: the engine was cancelled there; what it gave before its end still lands
  
 +    /// TF_THINK_OFF_SPLIT: whether a thinking-off reply's text before its close token is its reasoning, so far.
 +    fn strayClose(g: *const Generation, finished: bool) think_off_split.Decision {
@@ -75,10 +78,10 @@ index 0c5bbfb3c..0e4185b19 100644
 +    }
 +
      fn eos(g: *const Generation, t: u32) bool {
-         return !g.ignore_eos and std.mem.indexOfScalar(u32, g.srv.eos, t) != null;
+         return g.grammar.ends(g.ignore_eos, g.srv.eos, t);
      }
-@@ -151,9 +159,15 @@ pub const Generation = struct {
-         if (g.srv.text.vtable.format == .kimi) return @import("chat_kimi.zig").stream(g, sink);
+@@ -163,9 +171,15 @@ pub const Generation = struct {
+         if (@import("chat_inkling2.zig").enabled(g.srv)) return @import("chat_inkling2.zig").stream(g, sink);
          const raw_visible = g.stops.visible(all, true);
          const text = try @import("tool_minimax.zig").dsml(g.a, raw_visible, g.tools); // MiniMax-M3's calls as DSML
 +        var think_now = g.thinking;
@@ -94,8 +97,8 @@ index 0c5bbfb3c..0e4185b19 100644
              const split = if (g.recipient) |*r| try r.split(g.a, text, .streaming) else blk: {
                  const original_close = try g.visible.closeOf(g.a, reply_text.decodeText, g.srv.text, g.srv.close_id);
                  const close = try @import("tool_minimax.zig").closeAfterRewrite(g.a, raw_visible, g.tools, original_close);
-@@ -297,7 +311,9 @@ pub const Generation = struct {
-         const native = if (g.srv.text.vtable.format == .kimi) try @import("chat_kimi.zig").read(g, content_tokens, true) else null;
+@@ -323,7 +337,9 @@ pub const Generation = struct {
+         const native: ?@import("native_reply.zig").Result = if (g.srv.text.vtable.format == .kimi) try @import("chat_kimi.zig").read(g, content_tokens, true) else if (inkling) try @import("chat_inkling2.zig").read(g, content_tokens, true) else null;
          const raw_visible = g.stops.visible(raw, false);
          const visible = if (native) |n| n.content else try @import("tool_minimax.zig").dsml(a, raw_visible, g.tools);
 -        const close_at: ?reply_text.Close = if (native == null and g.thinking)
@@ -105,31 +108,31 @@ index 0c5bbfb3c..0e4185b19 100644
              try @import("tool_minimax.zig").closeAfterRewrite(a, raw_visible, g.tools, try reply_text.closeWhere(a, reply_text.decodeText, g.srv.text, content_tokens, g.srv.close_id))
          else
              null;
-@@ -307,7 +323,7 @@ pub const Generation = struct {
+@@ -333,7 +349,7 @@ pub const Generation = struct {
          const text = if (close.len > 0) try std.mem.concat(a, u8, &.{ visible, close }) else visible;
          var content: []const u8 = text;
          var reasoning: ?[]const u8 = null;
 -        const read = g.thinking or g.recipient != null; // the reply's split text is its content
 +        const read = think or g.recipient != null; // the reply's split text is its content
          if (native) |n| {
-             const r = reply_text.pyStrip(n.reasoning);
+             const r = if (inkling) n.reasoning else reply_text.pyStrip(n.reasoning);
              reasoning = if (r.len > 0) r else null;
-@@ -398,7 +414,7 @@ pub const Generation = struct {
+@@ -445,7 +461,7 @@ pub const Generation = struct {
              .ok => |v| try spec.put(a, "proposer", v),
              .err => {},
          };
 -        const think_end: ?u32 = if (reasons) g.srv.text.tokenId(g.srv.markers.close) else null;
 +        const think_end: ?u32 = if (reasons or stray) g.srv.text.tokenId(g.srv.markers.close) else null;
-         const reply: Reply = .{
+         var reply: Reply = .{
              .content = content,
              .stop_sequence = g.stops.matched(raw),
 diff --git a/zig/src/server/cli.zig b/zig/src/server/cli.zig
-index ffd4b76b0..ad1cc902d 100644
+index b709b6652..2fa6583b2 100644
 --- a/zig/src/server/cli.zig
 +++ b/zig/src/server/cli.zig
-@@ -491,7 +491,7 @@ fn apply(a: Allocator, out: *Args, name: []const u8, value: ?[]const u8, u: *Usa
+@@ -389,7 +389,7 @@ fn apply(a: Allocator, out: *Args, name: []const u8, value: ?[]const u8, u: *Usa
          out.compact_keep = @intCast(n);
-     } else if (is(name, "--compact-memory")) out.compact_memory = v else if (is(name, "--slide")) out.slide = true else if (is(name, "--slide-drift-gate")) out.slide_drift_gate = true else if (is(name, "--slide-graph")) out.slide_graph = v else if (is(name, "--parallel")) out.parallel = v else if (is(name, "--backend")) out.backend = v else if (is(name, "--cortheon")) out.cortheon = true else if (is(name, "--vision")) out.vision = true else if (is(name, "--vision-urls")) out.vision_urls = true else if (is(name, "--vision-pdf")) out.vision_pdf = true else if (is(name, "--vision-max-images")) {
+     } else if (is(name, "--compact-memory")) out.compact_memory = v else if (is(name, "--slide")) out.slide = true else if (is(name, "--slide-drift-gate")) out.slide_drift_gate = true else if (is(name, "--slide-graph")) out.slide_graph = v else if (is(name, "--parallel")) out.parallel, out.parallel_named = .{ v, true } else if (is(name, "--backend")) out.backend = v else if (is(name, "--cortheon")) out.cortheon = true else if (is(name, "--vision")) out.vision = true else if (is(name, "--vision-urls")) out.vision_urls = true else if (is(name, "--vision-pdf")) out.vision_pdf = true else if (is(name, "--vision-image-share")) out.vision_image_share = if (std.mem.eql(u8, v, "fixed")) .fixed else .request else if (is(name, "--vision-max-images")) {
          const n = try int(u, a, name, v);
 -        if (n < 1 or n > 64) return fail(u, a, "argument --vision-max-images: expected 1 to 64 images: '{s}'", .{v});
 +        if (n < 1 or n > 100) return fail(u, a, "argument --vision-max-images: expected 1 to 100 images: '{s}'", .{v});
@@ -195,28 +198,28 @@ index 000000000..c69b24c57
 +    try std.testing.expectEqualStrings("<|nope|>", unknown);
 +}
 diff --git a/zig/src/server/root.zig b/zig/src/server/root.zig
-index 0f5b6dd08..013509988 100644
+index 1d3e4c2aa..ade9f1ebb 100644
 --- a/zig/src/server/root.zig
 +++ b/zig/src/server/root.zig
-@@ -17,6 +17,8 @@ pub const Server = server.Server;
- pub const Config = server.Config;
+@@ -18,6 +18,8 @@ pub const Config = server.Config;
  
  test {
+     _ = @import("cache_flush.zig");
 +    _ = @import("extra_eos.zig");
 +    _ = @import("think_off_split.zig");
      _ = @import("drafter_test.zig");
      _ = @import("startup_receipt.zig");
      _ = @import("kimi_prompt_test.zig");
-@@ -123,6 +125,7 @@ test {
+@@ -139,6 +141,7 @@ test {
      _ = @import("process_resident.zig");
      _ = @import("log.zig");
      _ = @import("log_test.zig");
 +    _ = @import("think_off_split_test.zig");
      _ = @import("request_log.zig");
-     _ = @import("request_journal_test.zig");
-     _ = @import("messages.zig");
+     _ = @import("request_log_replies_test.zig");
+     _ = @import("request_log_pdf_test.zig");
 diff --git a/zig/src/server/server.zig b/zig/src/server/server.zig
-index 2a3009396..11428e871 100644
+index 2ebfa3a6d..b8aa5cf32 100644
 --- a/zig/src/server/server.zig
 +++ b/zig/src/server/server.zig
 @@ -22,6 +22,7 @@ const clock = @import("clock.zig");
@@ -227,7 +230,7 @@ index 2a3009396..11428e871 100644
  const live = @import("live.zig");
  const slide_graph = @import("slide_graph.zig");
  const slide_lesson = @import("slide_lesson.zig");
-@@ -227,11 +228,12 @@ pub const Server = struct {
+@@ -154,11 +155,12 @@ pub const Server = struct {
              };
          };
          const a = srv.arena.allocator();
@@ -235,7 +238,7 @@ index 2a3009396..11428e871 100644
 +        srv.eos = try @import("extra_eos.zig").merge(a, text, try a.dupe(u32, text.eosIds()));
          if (text.tokenId(reply_text.channel_markers.close) != null) srv.markers = reply_text.channel_markers;
          const minimax = text.tokenId(reply_text.mm_markers.close) != null;
-         if (minimax) srv.markers = reply_text.mm_markers;
+         if (minimax) srv.markers = reply_text.mm_markers else if (srv.info.reasoning_optional and std.mem.eql(u8, srv.markers.close, reply_text.think_markers.close)) srv.markers.optional = true;
          srv.close_id = text.tokenId(srv.markers.close);
 +        if (@import("think_off_split.zig").hold() > 0) log.line("TF_THINK_OFF_SPLIT: a thinking-off reply that writes {s} in its first {d} tokens has its text before it as reasoning{s}", .{ srv.markers.close, @import("think_off_split.zig").hold(), if (srv.close_id == null) " (off: the tokenizer has no such token)" else "" });
          srv.recipients = recipient_reply.detect(text);
@@ -544,5 +547,5 @@ index 000000000..c28b6c003
 +    };
 +}
 -- 
-2.53.0
+2.56.0
 

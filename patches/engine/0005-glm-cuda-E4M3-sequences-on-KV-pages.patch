@@ -1,34 +1,39 @@
-From 1d9da9771191f4557a3ebb40d255575c831e4b89 Mon Sep 17 00:00:00 2001
-From: MiaAI_Lab <mia.ailab1@gmail.com>
-Date: Fri, 20 Nov 2026 01:37:21 +0200
-Subject: [PATCH 05/12] glm cuda: E4M3 sequences on KV pages
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Takuya Fujimura <takuya.fujimura@gmail.com>
+Date: Fri, 27 Nov 2026 20:58:17 +0900
+Subject: [PATCH] glm cuda: E4M3 sequences on KV pages
 
+Ported to TensorFold v1.3.6 by hand: upstream's Shape (cuda_cache_shape.zig, the latent row width a parameter) replaced the
+pageCacheBytes helpers, so the E4M3 page layout (codes, then scales, then pooled keys; no MTP part beside DFlash2) now lives in
+Shape (kv8, head) and onPages/pageBytesOf read it. TF_KV_PAGES on, 1 and all page an E4M3 cache; any other value is refused
+(BadKvPages), as before. Upstream's startup paging matrix test is rewritten to that rule.
 ---
  zig/build/glm_family_host.zig                 |  1 +
  zig/glm_snapshot_host.zig                     | 81 +++++++++++++++++++
  zig/src/families/glm/cuda.zig                 |  1 +
+ zig/src/families/glm/cuda_cache_shape.zig     |  8 +-
  zig/src/families/glm/cuda_native.zig          | 11 ++-
  zig/src/families/glm/cuda_pages.zig           | 28 +++++--
- zig/src/families/glm/cuda_snapshot_layout.zig |  6 +-
+ zig/src/families/glm/cuda_snapshot_layout.zig |  8 +-
  zig/src/families/glm/cuda_start.zig           |  7 +-
- zig/src/families/glm/cuda_start_test.zig      | 13 ++-
- zig/src/families/glm/cuda_state.zig           | 52 ++++++++----
- 9 files changed, 163 insertions(+), 37 deletions(-)
+ zig/src/families/glm/cuda_start_test.zig      | 50 ++++++------
+ zig/src/families/glm/cuda_state.zig           | 57 ++++++++++---
+ 10 files changed, 195 insertions(+), 57 deletions(-)
 
 diff --git a/zig/build/glm_family_host.zig b/zig/build/glm_family_host.zig
-index 747675eb4..47fe64a02 100644
+index 210a0270b..c2a8830b2 100644
 --- a/zig/build/glm_family_host.zig
 +++ b/zig/build/glm_family_host.zig
-@@ -78,6 +78,7 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, glm: *std.Build.Module, mod
+@@ -88,6 +88,7 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, glm: *std.Build.Module, mod
      const snapshots = b.createModule(.{ .root_source_file = b.path("zig/glm_snapshot_host.zig"), .target = host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "glm", .module = glm }, .{ .name = "cuda", .module = cuda }, .{ .name = "core", .module = mods.core }, .{ .name = "engine_api", .module = api }, .{ .name = "copies", .module = copies } } });
      const snapshots_run = b.addRunArtifact(b.addTest(.{ .root_module = snapshots }));
      b.step("test-glm-snapshots-host", "Prompt-sized GLM state copies, page budgets and rank ordering without devices").dependOn(&snapshots_run.step);
 +    b.step("test-glm-kv-pages-host", "TF_KV_PAGES for bf16 and E4M3, its refusals and the windows' capacity, on the CPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{ "TF_KV_PAGES", "capacity keeps", "the plan's window" } })).step);
      step.dependOn(&snapshots_run.step);
-     b.step("test-glm-prompt-settings-host", "Actual opt-in settings and rank agreement on the CPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"prompt K experiment"} })).step);
+     b.step("test-glm-prompt-settings-host", "Actual opt-in settings and rank agreement on the CPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{ "prompt K experiment", "TF_GLM_PAIR_EXPERTS", "startup switches", "nvfp4 paired prompt staging bytes", "plan sizes as the Python" } })).step);
      const request_starts = b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"glm request starts:"} }));
 diff --git a/zig/glm_snapshot_host.zig b/zig/glm_snapshot_host.zig
-index b4e538db4..37330a3cc 100644
+index 028fcd35d..7a2e727e4 100644
 --- a/zig/glm_snapshot_host.zig
 +++ b/zig/glm_snapshot_host.zig
 @@ -597,3 +597,84 @@ test "GLM snapshots: TF_KV_SHARE's adapter reads GLM's decls as the store it rep
@@ -117,23 +122,57 @@ index b4e538db4..37330a3cc 100644
 +    }
 +}
 diff --git a/zig/src/families/glm/cuda.zig b/zig/src/families/glm/cuda.zig
-index 588f1481e..e28a6a2de 100644
+index 23b5f9689..418672111 100644
 --- a/zig/src/families/glm/cuda.zig
 +++ b/zig/src/families/glm/cuda.zig
-@@ -22,6 +22,7 @@ pub const shard = @import("cuda_shard.zig");
+@@ -24,6 +24,7 @@ pub const shard = @import("cuda_shard.zig");
  pub const weights = @import("cuda_weights.zig");
  pub const tile = @import("cuda_tile.zig");
  pub const forward = @import("cuda_forward.zig");
 +pub const state = @import("cuda_state.zig");
  pub const relay = @import("cuda_relay.zig");
  pub const config = @import("config.zig");
- pub const quant = @import("cuda_quant.zig");
+ pub const config_dsa = @import("config_dsa.zig");
+diff --git a/zig/src/families/glm/cuda_cache_shape.zig b/zig/src/families/glm/cuda_cache_shape.zig
+index d5fa92d35..cb12acc5d 100644
+--- a/zig/src/families/glm/cuda_cache_shape.zig
++++ b/zig/src/families/glm/cuda_cache_shape.zig
+@@ -12,6 +12,8 @@ pub const Shape = struct {
+     pool: usize, // rows a pooled key sums: 4 on GLM-5.3-Flash
+     keys: usize, // index key and gate rows a cache holds: a ring of index_ring, or maxInt for a whole sequence's
+     shared: std.StaticBitSet(config.max_layers) = .empty, // caches whose layer keeps no index keys (full GLM-5.3's)
++    kv8: bool = false, // E4M3 latent rows: a part's codes (`row` bytes a row) then their fp32 scales
++    head: bool = true, // the target MTP head's cache (the last) holds a part of the page; DFlash2 serves without it
+ 
+     /// `caches` caches: the loaded layers' (full GLM-5.3: all DSA, cache j is layer j's), then the MTP layer's.
+     pub fn of(c: anytype, caches: usize) Shape {
+@@ -32,9 +34,9 @@ pub const Shape = struct {
+         return n;
+     }
+ 
+-    /// One cache's latent rows on a page, and their pooled keys.
++    /// One cache's latent rows on a page (E4M3: the codes, then one fp32 scale a row), and their pooled keys.
+     pub fn latentBytes(s: Shape) usize {
+-        return page_rows * s.row * 2;
++        return page_rows * if (s.kv8) s.row + 4 else s.row * 2;
+     }
+ 
+     pub fn pkBytes(s: Shape) usize {
+@@ -54,7 +56,7 @@ pub const Shape = struct {
+     /// A page's bytes: every cache's part, padded to whole latent rows (page_rows a page) and whole token bytes.
+     pub fn pageBytes(s: Shape) u64 {
+         const unit = s.row * 2 / std.math.gcd(s.row * 2, page_rows) * page_rows;
+-        return (s.cacheAt(s.caches) + unit - 1) / unit * unit;
++        return (s.cacheAt(s.caches - @intFromBool(!s.head)) + unit - 1) / unit * unit;
+     }
+ 
+     /// TF_GLM_KV_HOST: every keyed cache's pooled keys on a device page of their own.
 diff --git a/zig/src/families/glm/cuda_native.zig b/zig/src/families/glm/cuda_native.zig
-index d87d19b1e..20c0553dd 100644
+index 810b89e55..7f7a60957 100644
 --- a/zig/src/families/glm/cuda_native.zig
 +++ b/zig/src/families/glm/cuda_native.zig
-@@ -514,6 +514,8 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
-         error.NoCommId => "GLM-5.3-Flash's ranks meet over NCCL: with TF_GLM_WORLD 2 or more, set NCCL_COMM_ID to rank 0's address:port on every host",
+@@ -500,6 +500,8 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+         error.MasterTooLong => "--master: too long for NCCL's root address (host:port in 320 bytes); give rank 0's address",
          error.RankMismatch => "the ranks' settings differ (each rank's log names the one): start them alike",
          error.Fp8OnPages => "--kv-cache fp8 keeps a window per stream: unset TF_KV_PAGES, or set it to auto or off",
 +        error.BadKvPages => "TF_KV_PAGES: give auto, on (or 1, all) or off (or 0)",
@@ -141,7 +180,7 @@ index d87d19b1e..20c0553dd 100644
          error.BadKvShare => "TF_KV_SHARE: give how many states the prompt store over the KV pages keeps, or 0 or unset for off",
          error.GlmKvShareMoved => "TF_GLM_KV_SHARE is now TF_KV_SHARE, the prompt store every family on the KV pool shares: set that instead",
          error.GlmRequestStartsWithSharedKv => "TF_GLM_REQUEST_STARTS=1 cannot be used with TF_KV_SHARE above 0: unset request starts or disable shared KV",
-@@ -549,7 +551,7 @@ test "TF_KV_SHARE past the slots a startup plan holds is refused, and the refusa
+@@ -532,7 +534,7 @@ test "TF_KV_SHARE past the slots a startup plan holds is refused, and the refusa
      try std.testing.expect(share_mod.tooMany(kv.most_snaps + 1) and explain(null, error.GlmShareTooMany) != null);
  }
  
@@ -150,7 +189,7 @@ index d87d19b1e..20c0553dd 100644
      try std.testing.expect(!try paging(null, 1, false));
      try std.testing.expect(!try paging("auto", 1, false));
      for ([_]usize{ 2, 3, 16 }) |w| {
-@@ -562,18 +564,21 @@ test "TF_KV_PAGES: auto pages from two ranks, off and 0 give windows, all and ot
+@@ -545,18 +547,21 @@ test "TF_KV_PAGES: auto pages from two ranks, off and 0 give windows, all and ot
          try std.testing.expect(!try paging("off", w, false));
          try std.testing.expect(!try paging("0", w, false));
          try std.testing.expect(try paging("all", w, false));
@@ -175,7 +214,7 @@ index d87d19b1e..20c0553dd 100644
  }
  
 diff --git a/zig/src/families/glm/cuda_pages.zig b/zig/src/families/glm/cuda_pages.zig
-index ee798111c..c0fe985ef 100644
+index a3d1a4a96..69f1bc42f 100644
 --- a/zig/src/families/glm/cuda_pages.zig
 +++ b/zig/src/families/glm/cuda_pages.zig
 @@ -14,14 +14,25 @@ pub fn tableLen(capacity: usize) usize {
@@ -248,22 +287,26 @@ index ee798111c..c0fe985ef 100644
          try p.pool.promise(l, n - adopted.len);
          errdefer p.pool.finish(l);
 diff --git a/zig/src/families/glm/cuda_snapshot_layout.zig b/zig/src/families/glm/cuda_snapshot_layout.zig
-index c7f08765e..97fe10236 100644
+index 384b54df5..65b33cacd 100644
 --- a/zig/src/families/glm/cuda_snapshot_layout.zig
 +++ b/zig/src/families/glm/cuda_snapshot_layout.zig
-@@ -87,8 +87,10 @@ pub const Plan = struct {
-         const latent = try std.math.mul(usize, at, @as(usize, c.kv_lora) * @as(usize, if (x.ls == 0) 2 else 1));
-         const ring = try std.math.mul(usize, @min(at, st.ring_rows), st.ring_row);
-         const pooled = try std.math.mul(usize, @min(at / sparse.pool + 2, x.pk_rows), @as(usize, c.i_dim) * 2);
--        try p.addCache(st, x, x.lc, latent, page_rows * @as(usize, c.kv_lora) * 2, x.ps);
+@@ -87,11 +87,13 @@ pub const Plan = struct {
+ 
+     fn rows(p: *Plan, st: *const State, c: *const Config, x: cache.Caches, j: usize, at: usize) !void {
+         const s = Shape.of(c, st.caches.len + 1);
+-        const latent = try std.math.mul(usize, at, s.row * @as(usize, if (x.ls == 0) 2 else 1));
++        const latent_row = s.row * @as(usize, if (x.ls == 0) 2 else 1);
++        const latent = try std.math.mul(usize, at, latent_row);
+         const ring = if (x.pk_rows == 0) 0 else try std.math.mul(usize, @min(at, st.ring_rows), st.ring_row); // shared: none
+         const pooled = try std.math.mul(usize, @min(at / s.pool + 2, x.pk_rows), s.i_dim * 2);
+-        try p.addCache(st, x, x.lc, latent, s.latentBytes(), x.ps);
 -        if (x.ls != 0) try p.add(st, x.ls, try std.math.mul(usize, at, @sizeOf(f32)));
-+        const latent_row = @as(usize, c.kv_lora) * @as(usize, if (x.ls == 0) 2 else 1);
 +        try p.addCache(st, x, x.lc, latent, page_rows * latent_row, x.ps);
 +        // E4M3 scales: beside the codes in the arena, or on pages a part's 512 after its codes
 +        if (x.ls != 0) try p.addCache(st, x, x.ls, try std.math.mul(usize, at, @sizeOf(f32)), page_rows * @sizeOf(f32), x.ps);
          try p.add(st, st.rings[2 * j], ring);
          try p.add(st, st.rings[2 * j + 1], ring);
-         try p.addCache(st, x, x.pk, pooled, page_rows / sparse.pool * @as(usize, c.i_dim) * 2, if (x.pks != 0) x.pks else x.ps);
+         try p.addCache(st, x, x.pk, pooled, s.pkBytes(), if (x.pks != 0) x.pks else x.ps);
 diff --git a/zig/src/families/glm/cuda_start.zig b/zig/src/families/glm/cuda_start.zig
 index b339144e6..4fb4cf469 100644
 --- a/zig/src/families/glm/cuda_start.zig
@@ -285,7 +328,7 @@ index b339144e6..4fb4cf469 100644
 +    return error.BadKvPages; // refused on every rank by name, not read as on
  }
 diff --git a/zig/src/families/glm/cuda_start_test.zig b/zig/src/families/glm/cuda_start_test.zig
-index 3b7fff9f2..54341b9f0 100644
+index 3b7fff9f2..85f336bdf 100644
 --- a/zig/src/families/glm/cuda_start_test.zig
 +++ b/zig/src/families/glm/cuda_start_test.zig
 @@ -62,13 +62,13 @@ fn run(w: *World, rank: usize, world: usize, text: ?[]const u8, kv8: bool) !void
@@ -327,52 +370,117 @@ index 3b7fff9f2..54341b9f0 100644
          try run(&w, 0, 2, mode, kv8);
          try std.testing.expect(w.connected[0]);
          try std.testing.expect(w.constructed[0]);
+@@ -125,35 +124,36 @@ test "GLM startup: failed liveness connection never resolves settings or constru
+     try std.testing.expectEqual(@as(usize, 0), w.reports);
+ }
+ 
+-test "GLM startup: legacy paging matrix preserves settings and reports each rank before construction" {
+-    const Case = struct { raw: ?[]const u8, single: bool, multi: bool, fp8_refuses: bool, mode: []const u8 };
++test "GLM startup: paging matrix preserves settings and reports each rank before construction" {
++    // `fp8`: the pool pages an E4M3 cache too (on, 1, all; auto keeps windows for it); `bad`: refused by name on every rank
++    const Case = struct { raw: ?[]const u8, single: bool, multi: bool, fp8: bool, bad: bool, mode: []const u8 };
+     const cases = [_]Case{
+-        .{ .raw = null, .single = false, .multi = true, .fp8_refuses = false, .mode = "auto" },
+-        .{ .raw = "auto", .single = false, .multi = true, .fp8_refuses = false, .mode = "auto" },
+-        .{ .raw = "off", .single = false, .multi = false, .fp8_refuses = false, .mode = "off" },
+-        .{ .raw = "0", .single = false, .multi = false, .fp8_refuses = false, .mode = "off" },
+-        .{ .raw = "on", .single = true, .multi = true, .fp8_refuses = true, .mode = "on" },
+-        .{ .raw = "1", .single = true, .multi = true, .fp8_refuses = true, .mode = "on" },
+-        .{ .raw = "all", .single = true, .multi = true, .fp8_refuses = true, .mode = "on" },
+-        .{ .raw = "", .single = true, .multi = true, .fp8_refuses = true, .mode = "on" },
+-        .{ .raw = "false", .single = true, .multi = true, .fp8_refuses = true, .mode = "on" },
+-        .{ .raw = "AUTO", .single = true, .multi = true, .fp8_refuses = true, .mode = "on" },
+-        .{ .raw = "00", .single = true, .multi = true, .fp8_refuses = true, .mode = "on" },
+-        .{ .raw = " 0 ", .single = true, .multi = true, .fp8_refuses = true, .mode = "on" },
+-        .{ .raw = "off\n\x1b[31m", .single = true, .multi = true, .fp8_refuses = true, .mode = "on" },
++        .{ .raw = null, .single = false, .multi = true, .fp8 = false, .bad = false, .mode = "auto" },
++        .{ .raw = "auto", .single = false, .multi = true, .fp8 = false, .bad = false, .mode = "auto" },
++        .{ .raw = "off", .single = false, .multi = false, .fp8 = false, .bad = false, .mode = "off" },
++        .{ .raw = "0", .single = false, .multi = false, .fp8 = false, .bad = false, .mode = "off" },
++        .{ .raw = "on", .single = true, .multi = true, .fp8 = true, .bad = false, .mode = "on" },
++        .{ .raw = "1", .single = true, .multi = true, .fp8 = true, .bad = false, .mode = "on" },
++        .{ .raw = "all", .single = true, .multi = true, .fp8 = true, .bad = false, .mode = "on" },
++        .{ .raw = "", .single = true, .multi = true, .fp8 = true, .bad = true, .mode = "on" },
++        .{ .raw = "false", .single = true, .multi = true, .fp8 = true, .bad = true, .mode = "on" },
++        .{ .raw = "AUTO", .single = true, .multi = true, .fp8 = true, .bad = true, .mode = "on" },
++        .{ .raw = "00", .single = true, .multi = true, .fp8 = true, .bad = true, .mode = "on" },
++        .{ .raw = " 0 ", .single = true, .multi = true, .fp8 = true, .bad = true, .mode = "on" },
++        .{ .raw = "off\n\x1b[31m", .single = true, .multi = true, .fp8 = true, .bad = true, .mode = "on" },
+     };
+     for (cases) |c| for (1..17) |world| for ([_]bool{ false, true }) |kv8| {
+         const last_rank = @min(world, 2);
+         for (0..last_rank) |rank| {
+             var w: World = .{ .expected_world = world };
+-            if (kv8 and c.fp8_refuses) {
+-                try std.testing.expectError(error.Fp8OnPages, run(&w, rank, world, c.raw, kv8));
++            if (c.bad) {
++                try std.testing.expectError(error.BadKvPages, run(&w, rank, world, c.raw, kv8));
+                 try std.testing.expect(!w.constructed[rank]);
+                 try std.testing.expectEqual(@as(usize, 0), w.reports);
+                 try std.testing.expectEqual(@as(usize, 1), w.notifications);
+                 continue;
+             }
+-            const pages = !kv8 and (if (world == 1) c.single else c.multi);
++            const pages = if (kv8) c.fp8 else (if (world == 1) c.single else c.multi);
+             try run(&w, rank, world, c.raw, kv8);
+             try std.testing.expectEqualDeep(Settings{ .kv8 = kv8, .pages = pages }, w.settings[rank].?);
+             try std.testing.expectEqual(@as(usize, 1), w.reports);
 diff --git a/zig/src/families/glm/cuda_state.zig b/zig/src/families/glm/cuda_state.zig
-index d7c13b587..440a31e6a 100644
+index 1bd875aaa..7bf7e18c5 100644
 --- a/zig/src/families/glm/cuda_state.zig
 +++ b/zig/src/families/glm/cuda_state.zig
-@@ -65,9 +65,10 @@ pub fn mlaLayers(w: *const weights.Weights) usize {
-     return nd;
- }
- 
--/// One cache's part of a page: its latent rows, then their pools' keys.
--fn pageCacheBytes(c: anytype) usize {
--    return page_rows * c.kv_lora * 2 + page_rows / sparse.pool * c.i_dim * 2;
-+/// One cache's part of a page: its latent rows (bf16, or E4M3 codes then their fp32 scales), then their pools' keys.
-+pub fn pageCacheBytes(c: anytype, kv8: bool) usize {
-+    const latent_row: usize = if (kv8) c.kv_lora + 4 else c.kv_lora * 2;
-+    return page_rows * latent_row + page_rows / sparse.pool * c.i_dim * 2;
- }
- 
- /// TF_GLM_KV_HOST: one cache's pooled keys on a device page of their own, and that page's bytes.
-@@ -81,13 +82,21 @@ pub fn pkPageBytes(w: *const weights.Weights) u64 {
- 
- /// A page's bytes: every DSA layer's part, then the MTP layer's (13,056 a row on GLM-5.3-Flash).
- pub fn pageBytes(w: *const weights.Weights) u64 {
--    return (mlaLayers(w) + 1) * pageCacheBytes(&w.config);
-+    return pageBytesOf(w, false, true);
+@@ -82,9 +82,26 @@ pub fn pageBytes(w: *const weights.Weights) u64 {
+     return shapeOf(w).pageBytes();
  }
  
 -/// Cache `j`'s rows on pages: its part of page 0 at `p.kv`, the others through the table.
--fn onPages(x: *dsa_block.Caches, c: anytype, p: Paged, table: u64, j: usize) void {
--    x.lc = p.kv + j * pageCacheBytes(c);
--    x.pk = if (p.pk != 0) p.pk + j * pkCacheBytes(c) else x.lc + page_rows * c.kv_lora * 2;
++/// The caches' shape for a cache format: `kv8` (E4M3 codes then their fp32 scales in each part's latent rows) and
++/// whether the target MTP head's cache holds a part of the page (`head`; DFlash2 serves without it).
++pub fn shapeFor(w: *const weights.Weights, kv8: bool, head: bool) Shape {
++    var s = shapeOf(w);
++    s.kv8 = kv8;
++    s.head = head;
++    return s;
++}
++
 +/// A page's bytes for this cache format: every DSA layer's part, then the target MTP head's if it is loaded
-+/// (bf16 13,056 a row, E4M3 6,960; 12,036 and 6,380 without the head, as beside DFlash2).
++/// (bf16 13,056 a row, E4M3 6,960; 11,968 and 6,380 without the head, as beside DFlash2).
 +pub fn pageBytesOf(w: *const weights.Weights, kv8: bool, head: bool) u64 {
-+    return (mlaLayers(w) + @intFromBool(head)) * pageCacheBytes(&w.config, kv8);
++    return shapeFor(w, kv8, head).pageBytes();
 +}
 +
 +/// Cache `j`'s rows on pages: its part of page 0 at `p.kv`, the others through the table. In E4M3 its codes come
 +/// first, then the part's scales (`ls`), then the pooled keys.
-+fn onPages(x: *dsa_block.Caches, c: anytype, p: Paged, table: u64, j: usize, kv8: bool) void {
-+    x.lc = p.kv + j * pageCacheBytes(c, kv8);
-+    if (kv8) x.ls = x.lc + page_rows * c.kv_lora;
-+    x.pk = if (p.pk != 0) p.pk + j * pkCacheBytes(c) else if (kv8) x.ls + page_rows * 4 else x.lc + page_rows * c.kv_lora * 2;
+ fn onPages(x: *dsa_block.Caches, s: Shape, p: Paged, table: u64, j: usize) void {
+     x.lc = p.kv + s.cacheAt(j);
++    if (s.kv8) x.ls = x.lc + page_rows * s.row;
+     x.pk = if (!s.pooled(j)) 0 else if (p.pk != 0) p.pk + s.pooledBefore(j) * s.pkBytes() else x.lc + s.latentBytes();
      x.pks = p.pk_page;
      x.pt = table;
-     x.ps = p.page_bytes;
-@@ -399,6 +408,8 @@ pub const State = struct {
+@@ -92,7 +109,7 @@ fn onPages(x: *dsa_block.Caches, s: Shape, p: Paged, table: u64, j: usize) void
+ }
+ 
+ /// A State's fields in order; on pages (a table of `table` entries) no latent or pooled rows, and the table last.
+-fn stateSizes(gpa: std.mem.Allocator, w: *const weights.Weights, capacity: usize, kv8: bool, table: ?usize) ![]usize {
++fn stateSizes(gpa: std.mem.Allocator, w: *const weights.Weights, capacity: usize, kv8: bool, table: ?usize, head: bool) ![]usize {
+     const c = &w.config;
+     const s = &w.share;
+     const nd = mlaLayers(w);
+@@ -108,9 +125,10 @@ fn stateSizes(gpa: std.mem.Allocator, w: *const weights.Weights, capacity: usize
+     try sizes.appendSlice(gpa, &.{ nk * window_rows * n * 4, nk * window_rows * n * 2, nk * window_rows * n * 4, nk * window_rows * s.kda.len() * 4 });
+     const lc_bytes = try latent.cacheBytes(capacity, c.latentRow(), kv8);
+     const shape = shapeOf(w);
+-    for (0..nd + 1) |j| { // a shared layer's cache: its latent rows alone
+-        const k: usize = @intFromBool(shape.pooled(j));
+-        try sizes.appendSlice(gpa, &.{ rows * lc_bytes, k * ring_rows * c.i_dim * 2, k * ring_rows * c.i_dim * 2, k * rows * pk_rows * c.i_dim * 2 });
++    for (0..nd + 1) |j| { // a shared layer's cache: its latent rows alone; without the target MTP head its cache is empty
++        const keep: usize = @intFromBool(j < nd or head);
++        const k: usize = keep * @intFromBool(shape.pooled(j));
++        try sizes.appendSlice(gpa, &.{ rows * keep * lc_bytes, k * ring_rows * c.i_dim * 2, k * ring_rows * c.i_dim * 2, k * rows * pk_rows * c.i_dim * 2 });
+     }
+     try sizes.appendSlice(gpa, &.{ 4, c.hidden * 2 }); // MTP position and sequence-owned first-draft row
+     if (table) |t| try sizes.append(gpa, t * 4);
+@@ -429,6 +447,8 @@ pub const State = struct {
      mtp_base: usize = 0,
      prompt_hidden: u64, // first-draft row owned and charged by this sequence arena
      table: u64 = 0, // on pages: its page table (i32, `pages` entries), else 0
@@ -381,7 +489,13 @@ index d7c13b587..440a31e6a 100644
      pages: []const u32 = &.{}, // on pages: the page ids its table holds, in row order (none while no stream holds it)
  
      pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *const weights.Weights, capacity: usize) !State {
-@@ -411,19 +422,30 @@ pub const State = struct {
+@@ -436,24 +456,35 @@ pub const State = struct {
+     }
+ 
+     pub fn initFormat(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *const weights.Weights, capacity: usize, kv8: bool) !State {
+-        return make(gpa, d, w, capacity, kv8, null);
++        return make(gpa, d, w, capacity, kv8, null, true);
+     }
  
      /// A sequence whose latent rows and pooled keys are pages of `p`; it holds no rows until a stream maps some.
      pub fn initPaged(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *const weights.Weights, capacity: usize, p: Paged) !State {
@@ -415,35 +529,36 @@ index d7c13b587..440a31e6a 100644
          const c = &w.config;
          const s = &w.share;
          const nk = w.layers.len - mlaLayers(w);
-@@ -431,7 +453,7 @@ pub const State = struct {
+@@ -461,7 +492,7 @@ pub const State = struct {
          const n = s.kda.len() * c.kda_dim;
          const kw = @import("cuda_kda_block.zig").rowWidth(s.kda.len()); // TF_GLM_KDA_PAD
-         const pk_rows = capacity / sparse.pool + 2;
+         const pk_rows = capacity / c.kpool + 2;
 -        const sizes = try stateSizes(gpa, w, capacity, kv8, if (paged) |q| q.pages else null);
 +        const sizes = try stateSizes(gpa, w, capacity, kv8, if (paged) |q| q.pages else null, head);
          defer gpa.free(sizes);
          const p = try gpa.alloc(u64, sizes.len);
          defer gpa.free(p);
-@@ -446,7 +468,7 @@ pub const State = struct {
+@@ -477,7 +508,7 @@ pub const State = struct {
          const rings = try gpa.alloc(u64, 2 * (nd + 1));
          for (0..nd + 1) |j| rings[2 * j ..][0..2].* = .{ p[9 + 4 * j], p[10 + 4 * j] };
-         const ring_rows = @min(capacity, index_ring);
--        var st: State = .{ .ring_rows = ring_rows, .ring_row = c.i_dim * 2, .rings = rings, .arena = a, .gpa = gpa, .capacity = capacity, .pos_dev = p[0], .conv = p[1], .rec = p[2], .proj = p[3], .save_k = p[4], .save_v = p[5], .save_g = p[6], .save_b = p[7], .cur = cur, .heads = s.kda.len(), .mtp_caches = .{ .lc = p[8 + 4 * nd], .ls = if (kv8) p[8 + 4 * nd] + capacity * c.kv_lora else 0, .ik = p[9 + 4 * nd], .ig = p[10 + 4 * nd], .pk = p[11 + 4 * nd], .pk_rows = pk_rows }, .mtp_pos_dev = p[12 + 4 * nd], .prompt_hidden = p[13 + 4 * nd], .kda_layers = nk, .caches = caches, .conv_c = 3 * n, .rec_layer = s.kda.len() * kda.dk * kda.dv * 4, .proj_layer = window_rows * kw, .proj_row = kw };
-+        var st: State = .{ .ring_rows = ring_rows, .ring_row = c.i_dim * 2, .rings = rings, .arena = a, .gpa = gpa, .capacity = capacity, .pos_dev = p[0], .conv = p[1], .rec = p[2], .proj = p[3], .save_k = p[4], .save_v = p[5], .save_g = p[6], .save_b = p[7], .cur = cur, .heads = s.kda.len(), .mtp_caches = .{ .lc = p[8 + 4 * nd], .ls = if (kv8) p[8 + 4 * nd] + @intFromBool(head) * capacity * c.kv_lora else 0, .ik = p[9 + 4 * nd], .ig = p[10 + 4 * nd], .pk = p[11 + 4 * nd], .pk_rows = pk_rows }, .mtp_pos_dev = p[12 + 4 * nd], .prompt_hidden = p[13 + 4 * nd], .kda_layers = nk, .caches = caches, .conv_c = 3 * n, .rec_layer = s.kda.len() * kda.dk * kda.dv * 4, .proj_layer = window_rows * kw, .proj_row = kw, .kv8 = kv8, .head = head };
+         const ring_rows = @min(capacity, shapeOf(w).keys);
+-        var st: State = .{ .pool = c.kpool, .ring_rows = ring_rows, .ring_row = c.i_dim * 2, .rings = rings, .arena = a, .gpa = gpa, .capacity = capacity, .pos_dev = p[0], .conv = p[1], .rec = p[2], .proj = p[3], .save_k = p[4], .save_v = p[5], .save_g = p[6], .save_b = p[7], .cur = cur, .heads = s.kda.len(), .mtp_caches = .{ .lc = p[8 + 4 * nd], .ls = if (kv8) p[8 + 4 * nd] + capacity * c.latentRow() else 0, .ik = p[9 + 4 * nd], .ig = p[10 + 4 * nd], .pk = p[11 + 4 * nd], .pk_rows = pk_rows }, .mtp_pos_dev = p[12 + 4 * nd], .prompt_hidden = p[13 + 4 * nd], .kda_layers = nk, .caches = caches, .conv_c = 3 * n, .rec_layer = s.kda.len() * kda.dk * kda.dv * 4, .proj_layer = window_rows * kw, .proj_row = kw };
++        var st: State = .{ .pool = c.kpool, .ring_rows = ring_rows, .ring_row = c.i_dim * 2, .rings = rings, .arena = a, .gpa = gpa, .capacity = capacity, .pos_dev = p[0], .conv = p[1], .rec = p[2], .proj = p[3], .save_k = p[4], .save_v = p[5], .save_g = p[6], .save_b = p[7], .cur = cur, .heads = s.kda.len(), .mtp_caches = .{ .lc = p[8 + 4 * nd], .ls = if (kv8) p[8 + 4 * nd] + @intFromBool(head) * capacity * c.latentRow() else 0, .ik = p[9 + 4 * nd], .ig = p[10 + 4 * nd], .pk = p[11 + 4 * nd], .pk_rows = pk_rows }, .mtp_pos_dev = p[12 + 4 * nd], .prompt_hidden = p[13 + 4 * nd], .kda_layers = nk, .caches = caches, .conv_c = 3 * n, .rec_layer = s.kda.len() * kda.dk * kda.dv * 4, .proj_layer = window_rows * kw, .proj_row = kw, .kv8 = kv8, .head = head };
          if (paged) |q| {
              st.table = p[14 + 4 * nd];
              st.capacity = 0; // no rows until a stream's pages are mapped
-@@ -457,8 +479,8 @@ pub const State = struct {
+@@ -488,9 +519,9 @@ pub const State = struct {
  
      /// A paged sequence's caches on the pages of `p` (the engine's own, made before its pool, placed when it is made).
      pub fn place(st: *State, w: *const weights.Weights, p: Paged) void {
--        for (st.caches, 0..) |*x, j| onPages(x, &w.config, p, st.table, j);
--        onPages(&st.mtp_caches, &w.config, p, st.table, st.caches.len);
-+        for (st.caches, 0..) |*x, j| onPages(x, &w.config, p, st.table, j, st.kv8);
-+        if (st.head) onPages(&st.mtp_caches, &w.config, p, st.table, st.caches.len, st.kv8);
+-        const s = shapeOf(w);
++        const s = shapeFor(w, st.kv8, st.head);
+         for (st.caches, 0..) |*x, j| onPages(x, s, p, st.table, j);
+-        onPages(&st.mtp_caches, s, p, st.table, st.caches.len);
++        if (st.head) onPages(&st.mtp_caches, s, p, st.table, st.caches.len);
      }
  
      pub fn deinit(st: *State) void {
 -- 
-2.53.0
+2.56.0
 

@@ -1,9 +1,11 @@
-From 7ecfbdeb8ea1a9261d10afef013955330b935532 Mon Sep 17 00:00:00 2001
-From: MiaAI_Lab <mia.ailab1@gmail.com>
-Date: Fri, 20 Nov 2026 01:38:56 +0200
-Subject: [PATCH 06/12] glm cuda: E4M3 caches on KV pages (pool, launches,
- checks)
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Takuya Fujimura <takuya.fujimura@gmail.com>
+Date: Fri, 27 Nov 2026 20:58:41 +0900
+Subject: [PATCH] glm cuda: E4M3 caches on KV pages (pool, launches, checks)
 
+Ported to TensorFold v1.3.6: the paged E4M3 chunks and the token-unit check sit before upstream's roped (576-wide) mla path in
+cuda_latent.chunks, which keeps refusing E4M3 there; the contract records join upstream's pending list; the selectTokens
+test follows upstream's Geometry argument.
 ---
  zig/build/glm_family_host.zig                 |   2 +-
  zig/glm_snapshot_host.zig                     |  60 +++++
@@ -19,25 +21,24 @@ Subject: [PATCH 06/12] glm cuda: E4M3 caches on KV pages (pool, launches,
  zig/src/families/glm/cuda_pages.zig           |  29 ++-
  zig/src/families/glm/cuda_pages_test.zig      |  38 +++
  zig/src/families/glm/cuda_sparse.zig          |   5 +-
- zig/src/families/glm/cuda_state.zig           |   2 +-
- 15 files changed, 426 insertions(+), 30 deletions(-)
+ 14 files changed, 425 insertions(+), 29 deletions(-)
  create mode 100644 zig/src/core/contract/glm_kv_paged_records.zig
 
 diff --git a/zig/build/glm_family_host.zig b/zig/build/glm_family_host.zig
-index 47fe64a02..a5ee6f78a 100644
+index c2a8830b2..85cff01d0 100644
 --- a/zig/build/glm_family_host.zig
 +++ b/zig/build/glm_family_host.zig
-@@ -78,7 +78,7 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, glm: *std.Build.Module, mod
+@@ -88,7 +88,7 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, glm: *std.Build.Module, mod
      const snapshots = b.createModule(.{ .root_source_file = b.path("zig/glm_snapshot_host.zig"), .target = host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "glm", .module = glm }, .{ .name = "cuda", .module = cuda }, .{ .name = "core", .module = mods.core }, .{ .name = "engine_api", .module = api }, .{ .name = "copies", .module = copies } } });
      const snapshots_run = b.addRunArtifact(b.addTest(.{ .root_module = snapshots }));
      b.step("test-glm-snapshots-host", "Prompt-sized GLM state copies, page budgets and rank ordering without devices").dependOn(&snapshots_run.step);
 -    b.step("test-glm-kv-pages-host", "TF_KV_PAGES for bf16 and E4M3, its refusals and the windows' capacity, on the CPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{ "TF_KV_PAGES", "capacity keeps", "the plan's window" } })).step);
 +    b.step("test-glm-kv-pages-host", "TF_KV_PAGES for bf16 and E4M3, the page layouts, admission and refusals, on the CPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{ "TF_KV_PAGES", "capacity keeps", "the plan's window", "a paged stream", "the engine's own sequence holds", "a pool is refused", "a follower", "TF_KV_POISON", "every host allocation failure while making the pages", "E4M3 pages", "a request needing more pages" } })).step);
      step.dependOn(&snapshots_run.step);
-     b.step("test-glm-prompt-settings-host", "Actual opt-in settings and rank agreement on the CPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"prompt K experiment"} })).step);
+     b.step("test-glm-prompt-settings-host", "Actual opt-in settings and rank agreement on the CPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{ "prompt K experiment", "TF_GLM_PAIR_EXPERTS", "startup switches", "nvfp4 paired prompt staging bytes", "plan sizes as the Python" } })).step);
      const request_starts = b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"glm request starts:"} }));
 diff --git a/zig/glm_snapshot_host.zig b/zig/glm_snapshot_host.zig
-index 37330a3cc..573d64b71 100644
+index 7a2e727e4..4de02cc1c 100644
 --- a/zig/glm_snapshot_host.zig
 +++ b/zig/glm_snapshot_host.zig
 @@ -678,3 +678,63 @@ test "GLM snapshots: an E4M3 paged sequence keeps and resumes its codes, scales
@@ -163,10 +164,10 @@ index 000000000..f86953ac5
 +    for (cuda) |r| _ = try twin(r);
 +}
 diff --git a/zig/src/core/contract/measurements/pending_133.zig b/zig/src/core/contract/measurements/pending_133.zig
-index 6fc30d750..9ed1d36ab 100644
+index 56af8cdf4..75331f429 100644
 --- a/zig/src/core/contract/measurements/pending_133.zig
 +++ b/zig/src/core/contract/measurements/pending_133.zig
-@@ -37,8 +37,11 @@ pub const records = [_]Override{
+@@ -42,8 +42,11 @@ pub const records = [_]Override{
      .{ .name = "gdn_prep tf_gdn_prep_64", .usage = .{ .{ .regs = 44, .static = 0, .bound = 128 }, .{ .regs = 40, .static = 0, .bound = 128 }, .{ .regs = 40, .static = 0, .bound = 128 }, .{ .regs = 46, .static = 0, .bound = 128 }, .{ .regs = 46, .static = 0, .bound = 128 } } },
      .{ .name = "gdn_prep tf_gdn_prep_64, 16 rows or fewer", .usage = .{ .{ .regs = 44, .static = 0, .bound = 128 }, .{ .regs = 40, .static = 0, .bound = 128 }, .{ .regs = 40, .static = 0, .bound = 128 }, .{ .regs = 46, .static = 0, .bound = 128 }, .{ .regs = 46, .static = 0, .bound = 128 } } },
      .{ .name = "glm_glue tf_glm_chunks_16_fp8", .usage = .{ .{ .regs = 64, .static = 0, .bound = 256 }, .{ .regs = 64, .static = 0, .bound = 256 }, .{ .regs = 64, .static = 0, .bound = 256 }, .{ .regs = 64, .static = 0, .bound = 256 }, .{ .regs = 64, .static = 0, .bound = 256 } } },
@@ -179,50 +180,50 @@ index 6fc30d750..9ed1d36ab 100644
      .{ .name = "norms tf_slerp_rows", .usage = .{ .{ .regs = 113, .static = 32, .bound = 256 }, .{ .regs = 113, .static = 32, .bound = 256 }, .{ .regs = 113, .static = 32, .bound = 256 }, .{ .regs = 113, .static = 32, .bound = 256 }, .{ .regs = 113, .static = 32, .bound = 256 } } },
      .{ .name = "qk_rows tf_qk_rows at dim 256", .usage = .{ .{ .regs = 30, .static = 32, .bound = 256 }, .{ .regs = 36, .static = 32, .bound = 256 }, .{ .regs = 36, .static = 32, .bound = 256 }, .{ .regs = 29, .static = 32, .bound = 256 }, .{ .regs = 29, .static = 32, .bound = 256 } } },
 diff --git a/zig/src/core/contract/registry.zig b/zig/src/core/contract/registry.zig
-index 79b2d8b11..a62d7f2a1 100644
+index f57bfe270..b3e0ab2c0 100644
 --- a/zig/src/core/contract/registry.zig
 +++ b/zig/src/core/contract/registry.zig
-@@ -484,6 +484,7 @@ test {
+@@ -487,6 +487,7 @@ test {
+     _ = @import("glm_f32w_pending.zig");
      _ = @import("glm_l2pf_pending.zig");
      _ = @import("exl3_prompt_pending.zig");
-     _ = @import("exl3_prompt_records.zig");
 +    _ = @import("glm_kv_paged_records.zig");
      _ = @import("registry_pending_test.zig");
      _ = @import("flashnext_pages_pending.zig");
      _ = @import("flashnext_attn_lanes_pending.zig");
 diff --git a/zig/src/core/contract/registry_joins.zig b/zig/src/core/contract/registry_joins.zig
-index 9a58c1a12..7631c78dd 100644
+index 796370336..a6cc060ad 100644
 --- a/zig/src/core/contract/registry_joins.zig
 +++ b/zig/src/core/contract/registry_joins.zig
-@@ -51,7 +51,8 @@ pub const cuda_pending = @import("qwen_whole_records.zig").records ++
-     @import("weight_only_records.zig").cuda ++
-     @import("hc_activation_records.zig").cuda ++
-     @import("qwen4_records.zig").cuda ++
--    @import("exl3_prompt_records.zig").cuda;
-+    @import("exl3_prompt_records.zig").cuda ++
+@@ -70,7 +70,8 @@ pub const cuda_pending = @import("qwen_whole_records.zig").records ++
+     @import("ricursive_prep_records.zig").cuda ++
+     @import("ricursive_attn_records.zig").cuda ++
+     @import("registry_media.zig").cuda_pending ++
+-    @import("h3_image_cuda_records.zig").records;
++    @import("h3_image_cuda_records.zig").records ++
 +    @import("glm_kv_paged_records.zig").cuda;
  pub const metal_before = @import("fsr_records.zig").metal ++
      @import("scale_index_records.zig").metal ++
      @import("lfm3_records.zig").metal;
 diff --git a/zig/src/families/glm/cuda_dsa_block.zig b/zig/src/families/glm/cuda_dsa_block.zig
-index 61d9c15aa..03d4457e9 100644
+index b85b328a4..875b2e932 100644
 --- a/zig/src/families/glm/cuda_dsa_block.zig
 +++ b/zig/src/families/glm/cuda_dsa_block.zig
-@@ -236,7 +236,8 @@ fn denseAttention(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scrat
- /// A cache's tables: latent rows `t`, and pooled keys `tk` (on their own device pages under TF_GLM_KV_HOST).
+@@ -295,7 +295,8 @@ fn denseAttention(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scrat
  fn tables(l: Layer, c: Caches) !struct { latent.Table, latent.Table } {
-     if (c.ps % (l.lw * 2) != 0) return error.LatentShape; // pages whole latent rows apart (the token lists' unit)
--    const t: latent.Table = .{ .pt = c.pt, .ps = c.ps, .page_rows = c.ps / (l.lw * 2) };
+     const rb = l.row() * 2;
+     if (c.ps % rb != 0) return error.LatentShape; // pages whole latent rows apart (the token lists' unit)
+-    const t: latent.Table = .{ .pt = c.pt, .ps = c.ps, .page_rows = c.ps / rb };
 +    // an E4M3 cache's sparse lists stay positions (its chunks take each key through the table); BF16's are page rows
-+    const t: latent.Table = .{ .pt = c.pt, .ps = c.ps, .page_rows = c.ps / (l.lw * 2), .logical = c.ls != 0 };
++    const t: latent.Table = .{ .pt = c.pt, .ps = c.ps, .page_rows = c.ps / rb, .logical = c.ls != 0 };
      return .{ t, .{ .pt = c.pt, .ps = if (c.pks != 0) c.pks else c.ps, .page_rows = t.page_rows } };
  }
  
 diff --git a/zig/src/families/glm/cuda_glue.zig b/zig/src/families/glm/cuda_glue.zig
-index b2b088ac7..7329a6bca 100644
+index ae2857e02..f8781e147 100644
 --- a/zig/src/families/glm/cuda_glue.zig
 +++ b/zig/src/families/glm/cuda_glue.zig
-@@ -52,6 +52,7 @@ pub const Kernels = struct {
+@@ -63,6 +63,7 @@ pub const Kernels = struct {
      expand_v: cuda.Function,
      lat_write: cuda.Function,
      lat_write_fp8: cuda.Function,
@@ -230,7 +231,7 @@ index b2b088ac7..7329a6bca 100644
      index_write: cuda.Function,
      pool_keys: cuda.Function,
      select_rows: cuda.Function,
-@@ -70,6 +71,8 @@ pub const Kernels = struct {
+@@ -81,6 +82,8 @@ pub const Kernels = struct {
      chunks_32: cuda.Function,
      chunks_16_fp8: cuda.Function,
      chunks_32_fp8: cuda.Function,
@@ -239,7 +240,7 @@ index b2b088ac7..7329a6bca 100644
      merge: cuda.Function,
      scores: cuda.Function,
  
-@@ -82,6 +85,8 @@ pub const Kernels = struct {
+@@ -93,6 +96,8 @@ pub const Kernels = struct {
          try k.chunks_32.allowDynamicShared(chunksSmem(32));
          try k.chunks_16_fp8.allowDynamicShared(chunksSmem(16));
          try k.chunks_32_fp8.allowDynamicShared(chunksSmem(32));
@@ -249,7 +250,7 @@ index b2b088ac7..7329a6bca 100644
      }
  };
 diff --git a/zig/src/families/glm/cuda_kv8_test.zig b/zig/src/families/glm/cuda_kv8_test.zig
-index 12f9f4df4..5cf5b2e0d 100644
+index 8c17a3261..924af3ab4 100644
 --- a/zig/src/families/glm/cuda_kv8_test.zig
 +++ b/zig/src/families/glm/cuda_kv8_test.zig
 @@ -138,24 +138,224 @@ test "GLM FP8 KV: real launchers preserve BF16 ABI and pass FP8 scale pointers f
@@ -306,8 +307,9 @@ index 12f9f4df4..5cf5b2e0d 100644
 +    recording(&d, &ks);
 +    Rec.arity[kid(ks.lat_write_fp8)] = 5;
 +    Rec.arity[kid(ks.lat_write_fp8_paged)] = 7;
-+    const set: glue.Set = .{ .glue = &ks };
-+    const stream: cuda.Stream = .{ .d = &d, .handle = null };
+     const set: glue.Set = .{ .glue = &ks };
+     const stream: cuda.Stream = .{ .d = &d, .handle = null };
+-    const paged: latent.Table = .{ .pt = 900, .ps = 6_684_672, .page_rows = 6_528 };
 +    // 11 DSA parts of 296,960 bytes a page; this cache's codes in page 0, its scales 262,144 bytes on
 +    const paged: latent.Table = .{ .pt = 900, .ps = 11 * 296_960, .page_rows = 11 * 296_960 / 1024, .logical = true };
 +    try latent.latentWriteFormat(set, stream, 100, 576, 200, 200 + 262_144, paged, 300, 7, 512);
@@ -338,9 +340,8 @@ index 12f9f4df4..5cf5b2e0d 100644
 +    Rec.arity[kid(ks.chunks_16_fp8_paged)] = 16;
 +    Rec.arity[kid(ks.chunks_32_fp8_paged)] = 16;
 +    Rec.arity[kid(ks.merge)] = 9;
-     const set: glue.Set = .{ .glue = &ks };
-     const stream: cuda.Stream = .{ .d = &d, .handle = null };
--    const paged: latent.Table = .{ .pt = 900, .ps = 6_684_672, .page_rows = 6_528 };
++    const set: glue.Set = .{ .glue = &ks };
++    const stream: cuda.Stream = .{ .d = &d, .handle = null };
 +    const ps: u64 = 11 * 296_960;
 +    const paged: latent.Table = .{ .pt = 900, .ps = ps, .page_rows = ps / 1024, .logical = true };
      const p: latent.Partials = .{ .po = 1000, .pm = 2000, .pl = 3000 };
@@ -489,10 +490,10 @@ index 12f9f4df4..5cf5b2e0d 100644
  
  const Ops = struct {
 diff --git a/zig/src/families/glm/cuda_lanes.zig b/zig/src/families/glm/cuda_lanes.zig
-index 37eedcc15..2a4eac9c8 100644
+index b3645004a..f18f630d8 100644
 --- a/zig/src/families/glm/cuda_lanes.zig
 +++ b/zig/src/families/glm/cuda_lanes.zig
-@@ -352,7 +352,7 @@ pub const Lanes = struct {
+@@ -353,7 +353,7 @@ pub const Lanes = struct {
  
      /// The lane host's admission: with a pool, a paged sequence and the request's pages are free.
      pub fn fits(self: *const Lanes, prompt: usize, max_tokens: usize) bool {
@@ -502,10 +503,10 @@ index 37eedcc15..2a4eac9c8 100644
      }
  
 diff --git a/zig/src/families/glm/cuda_latent.zig b/zig/src/families/glm/cuda_latent.zig
-index 82e402838..f141fa143 100644
+index c79cc58f2..35ed70c03 100644
 --- a/zig/src/families/glm/cuda_latent.zig
 +++ b/zig/src/families/glm/cuda_latent.zig
-@@ -55,16 +55,23 @@ pub fn cacheBytes(capacity: usize, lw: usize, kv8: bool) !usize {
+@@ -92,16 +92,23 @@ pub fn cacheBytes(capacity: usize, lw: usize, kv8: bool) !usize {
  }
  
  /// On pages: the stream's table (i32 page ids) and the step from page to page in bytes and latent rows; 0: in order.
@@ -533,18 +534,24 @@ index 82e402838..f141fa143 100644
  }
  
  /// latent.latent_write: rows of `lat` (stride `lat_stride`) into slots pos .. pos + rows - 1 (pos an i32 on device).
-@@ -88,20 +95,24 @@ pub fn attentionFormat(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64,
+@@ -125,9 +132,13 @@ pub fn attentionFormat(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64,
  }
  
- /// latent._dense_chunks (sparse false: keys through pos + r) and _sparse_chunks (row r's `counts` tokens of `tokens`).
+ /// latent._dense_chunks (keys through pos + r) and _sparse_chunks (row r's `counts` of `tokens`); `lw` 512 or 576.
 +/// BF16 takes the table always (pt 0: in order); E4M3 on pages its _paged kernels, the window's arguments then the table.
  fn chunks(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64, t: Table, pos: u64, tokens: u64, counts: u64, p: Partials, rows: usize, heads: usize, lw: usize, nch: usize, w: usize, scale: f32, hb: usize, sparse: bool) !void {
-     if (lw != 512) return error.LatentShape;
+     const rope_cols = try ropeOf(lw);
 -    if (scales != 0 and t.pt != 0) return error.Fp8OnPages;
 +    const kv8 = scales != 0;
 +    const paged8 = kv8 and t.pt != 0;
 +    // a paged sparse list's units are the kernel's: positions for E4M3 (Table.logical), the BF16 rows otherwise
 +    if (sparse and t.pt != 0 and t.logical != paged8) return error.TokenUnits;
+     if (rope_cols != 0) {
+         if (scales != 0) return error.LatentShape; // the E4M3 cache holds the latent alone
+         if (hb != heads_tile) return error.HeadBlock;
+@@ -135,16 +146,16 @@ fn chunks(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64,
+         return (try roped(set)).chunksOn(stream, qa, cache, pos, on, .{ .po = p.po, .pm = p.pm, .pl = p.pl }, rows, heads, nch, scale);
+     }
      const f = switch (hb) {
 -        heads_tile => if (scales == 0) set.glue.chunks_16 else set.glue.chunks_16_fp8,
 -        heads_tile_wide => if (scales == 0) set.glue.chunks_32 else set.glue.chunks_32_fp8,
@@ -564,7 +571,7 @@ index 82e402838..f141fa143 100644
          a.add(@as(i64, @intCast(t.ps)));
      }
 diff --git a/zig/src/families/glm/cuda_pages.zig b/zig/src/families/glm/cuda_pages.zig
-index c0fe985ef..1d9f61a5e 100644
+index 69f1bc42f..95f05ea2e 100644
 --- a/zig/src/families/glm/cuda_pages.zig
 +++ b/zig/src/families/glm/cuda_pages.zig
 @@ -180,10 +180,30 @@ pub const Pages = struct {
@@ -612,10 +619,10 @@ index c0fe985ef..1d9f61a5e 100644
          const page = p.page;
          if (p.poison) for (ids[kept..]) |id| try p.e.d.check(p.e.d.api.cuMemsetD32Async(p.base() + id * page, 0xFFFF_FFFF, page / 4, p.e.stream.handle), "cuMemsetD32Async");
 diff --git a/zig/src/families/glm/cuda_pages_test.zig b/zig/src/families/glm/cuda_pages_test.zig
-index a84a95863..b07885098 100644
+index 243e81118..3fe9647dd 100644
 --- a/zig/src/families/glm/cuda_pages_test.zig
 +++ b/zig/src/families/glm/cuda_pages_test.zig
-@@ -90,6 +90,7 @@ const Fake = struct {
+@@ -91,6 +91,7 @@ const Fake = struct {
          f.e.pages = null;
          f.e.images = null;
          f.e.settings = .{};
@@ -623,7 +630,7 @@ index a84a95863..b07885098 100644
          f.e.w = undefined;
          f.e.w.config = .{};
          f.e.w.share = try shard.Share.of(&f.e.w.config, 0, 2);
-@@ -536,3 +537,40 @@ test "capacity keeps a verify window past the context and a multiple of 64" {
+@@ -537,3 +538,40 @@ test "capacity keeps a verify window past the context and a multiple of 64" {
      try expectEqual(@as(usize, 330624), native.capacity(330529));
      try expect(native.capacity(330529) % 64 == 0);
  }
@@ -665,41 +672,28 @@ index a84a95863..b07885098 100644
 +    try expect(p.fits(600, 100));
 +}
 diff --git a/zig/src/families/glm/cuda_sparse.zig b/zig/src/families/glm/cuda_sparse.zig
-index ec2555e48..fc966337c 100644
+index 77ce903b8..50cd5e128 100644
 --- a/zig/src/families/glm/cuda_sparse.zig
 +++ b/zig/src/families/glm/cuda_sparse.zig
-@@ -120,7 +120,8 @@ pub fn splitAt(start: usize, from: usize, world: usize) bool {
+@@ -142,7 +142,8 @@ pub fn splitAt(start: usize, from: usize, world: usize) bool {
      return from > 0 and world > 1 and start >= from;
  }
  
--/// sparse.select_tokens: rows' tokens (i32 [rows][width], ascending, -1 padded; on pages their rows); count 0 if dense.
-+/// sparse.select_tokens: rows' tokens (i32 [rows][width], ascending, -1 padded; on pages their rows unless `t.logical`);
-+/// count 0 if dense. The pooled keys are read through `t.pt` either way.
- pub fn selectTokens(set: glue.Set, ops: cuda.Module, stream: cuda.Stream, qi: u64, wts: u64, w_stride: usize, pk: u64, t: latent.Table, pos: u64, host_pos: usize, rows: usize, heads: usize, d: usize, np_max_cap: usize, s: Scratch, tokens: u64, counts: u64) !void {
-     return selectTokensProfile(set, ops, stream, qi, wts, w_stride, pk, t, pos, host_pos, rows, heads, d, np_max_cap, s, tokens, counts, null, null);
+-/// sparse.select_tokens: rows' tokens (i32 [rows][g.width()], ascending, -1 padded; on pages their rows); 0 if dense.
++/// sparse.select_tokens: rows' tokens (i32 [rows][g.width()], ascending, -1 padded; on pages their rows unless `t.logical`);
++/// 0 if dense. The pooled keys are read through `t.pt` either way.
+ pub fn selectTokens(set: glue.Set, ops: cuda.Module, stream: cuda.Stream, qi: u64, wts: u64, w_stride: usize, pk: u64, t: latent.Table, pos: u64, host_pos: usize, rows: usize, heads: usize, d: usize, g: Geometry, np_max_cap: usize, s: Scratch, tokens: u64, counts: u64) !void {
+     return selectTokensProfile(set, ops, stream, qi, wts, w_stride, pk, t, pos, host_pos, rows, heads, d, g, np_max_cap, s, tokens, counts, null, null);
  }
-@@ -186,7 +187,7 @@ pub fn selectTokensProfile(set: glue.Set, ops: cuda.Module, stream: cuda.Stream,
-     args.add(@as(c_int, topk_pools));
+@@ -211,7 +212,7 @@ pub fn selectTokensProfile(set: glue.Set, ops: cuda.Module, stream: cuda.Stream,
+     args.add(@as(c_int, @intCast(g.topk)));
      args.add(tokens);
      args.add(counts);
 -    args.add(t.pt);
 +    args.add(if (t.logical) @as(u64, 0) else t.pt); // an E4M3 cache's lists stay positions; its chunks take the table
      args.add(@as(i64, @intCast(t.page_rows)));
+     args.add(@as(c_int, @intCast(g.pool)));
      try cuda_pdl.launch(assemble, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, stream, &args);
- }
-diff --git a/zig/src/families/glm/cuda_state.zig b/zig/src/families/glm/cuda_state.zig
-index 440a31e6a..3a3171762 100644
---- a/zig/src/families/glm/cuda_state.zig
-+++ b/zig/src/families/glm/cuda_state.zig
-@@ -86,7 +86,7 @@ pub fn pageBytes(w: *const weights.Weights) u64 {
- }
- 
- /// A page's bytes for this cache format: every DSA layer's part, then the target MTP head's if it is loaded
--/// (bf16 13,056 a row, E4M3 6,960; 12,036 and 6,380 without the head, as beside DFlash2).
-+/// (bf16 13,056 a row, E4M3 6,960; 11,968 and 6,380 without the head, as beside DFlash2).
- pub fn pageBytesOf(w: *const weights.Weights, kv8: bool, head: bool) u64 {
-     return (mlaLayers(w) + @intFromBool(head)) * pageCacheBytes(&w.config, kv8);
- }
 -- 
-2.53.0
+2.56.0
 
